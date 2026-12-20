@@ -1,0 +1,12 @@
+# Dependencies
+node_modules/
+
+# Wrangler
+.wrangler/
+dist/
+
+# Local environment values (never commit real secrets)
+.dev.vars
+
+# OS
+.DS_Store

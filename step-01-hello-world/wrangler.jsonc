@@ -1,0 +1,13 @@
+{
+  // Cloudflare Workers configuration for Step 01: Hello World.
+  // The Worker is named learn-mcp-step-01 so it can run alongside
+  // other steps without clashing.
+  "name": "learn-mcp-step-01",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-14",
+  // Node.js compatibility is on by default from 2026-08-04, so we
+  // do not set the nodejs_compat flag here.
+  "observability": {
+    "enabled": true
+  }
+}
