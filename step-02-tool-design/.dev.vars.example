@@ -1,0 +1,3 @@
+# Copy this file to .dev.vars and fill in your own local values.
+# Never commit .dev.vars — it can contain secrets.
+# This step has no secrets yet; later steps add them here.

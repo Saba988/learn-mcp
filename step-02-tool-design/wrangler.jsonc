@@ -1,0 +1,23 @@
+{
+	// Cloudflare Workers configuration for Step 02: Designing Good Tools.
+	// The Worker is named learn-mcp-step-02 so it can run alongside
+	// other steps without clashing.
+	"name": "learn-mcp-step-02",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-12-21",
+	// Notes are stored in Workers KV, bound to the Worker as env.NOTES.
+	// This is the real "learn-mcp-step-02-notes" namespace, created with:
+	//   npx wrangler kv namespace create learn-mcp-step-02-notes --binding NOTES
+	// Its returned "id" is configured below.
+	"kv_namespaces": [
+		{
+			"binding": "NOTES",
+			"id": "8d331257991b404585bfc8df232855d2"
+		}
+	],
+	// Node.js compatibility is on by default from 2026-08-04, so we
+	// do not set the nodejs_compat flag here.
+	"observability": {
+		"enabled": true
+	}
+}
