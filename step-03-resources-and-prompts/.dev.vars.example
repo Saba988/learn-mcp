@@ -1,0 +1,12 @@
+# Step 03 local development variables (placeholders only — never commit real values).
+#
+# Step 03 does not require any secrets: the Workers KV `NOTES` namespace is
+# bound in cloudflare.config.ts (bindings.kv({ id: "..." })), so nothing needs
+# to be supplied here for local `cf dev` or tests.
+#
+# Copy this file to `.dev.vars` locally if you ever need to add local-only
+# values, then add real deployed values with `cf workers secrets update <NAME>`
+# (run by hand in your own terminal). Never commit `.dev.vars`.
+
+# Example placeholder format (uncomment and fill in only if you add a value):
+# SOME_LOCAL_VALUE=replace-me-with-a-placeholder

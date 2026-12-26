@@ -8,7 +8,7 @@
     "noEmit": true,
     "isolatedModules": true,
     "skipLibCheck": true,
-    "types": ["./worker-configuration.d.ts", "node"]
+    "types": ["node"]
   },
-  "include": ["src/**/*.ts", "src/**/__tests__/**/*.ts"]
+  "include": ["src", "cloudflare.config.ts", ".cloudflare/types"]
 }

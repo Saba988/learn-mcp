@@ -25,6 +25,10 @@ type RpcResult = {
   structuredContent?: Record<string, unknown>;
   isError?: boolean;
   tools?: ToolDefinition[];
+  resourceTemplates?: Array<{ uriTemplate?: string; name?: string; description?: string; mimeType?: string }>;
+  contents?: Array<{ uri?: string; mimeType?: string; text?: string }>;
+  prompts?: Array<{ name?: string; title?: string; description?: string; arguments?: unknown }>;
+  messages?: Array<{ role?: string; content?: { type?: string; text?: string } }>;
 };
 
 type RpcResponse = {
@@ -158,6 +162,108 @@ async function clearNotes(): Promise<void> {
     await Promise.all(page.keys.map((key) => env.NOTES.delete(key.name)));
     cursor = page.list_complete ? undefined : page.cursor;
   } while (cursor !== undefined);
+}
+
+// ---------------------------------------------------------------------------
+// SSE / subscriptions/listen helpers for notification testing
+// ---------------------------------------------------------------------------
+
+/** Reads a single chunk from an SSE reader with a timeout. Returns null on timeout or stream end. */
+async function readSSEChunk(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  timeoutMs: number
+): Promise<ReadableStreamReadResult<Uint8Array> | null> {
+  const timeout = new Promise<never>((_, reject) =>
+    setTimeout(() => reject(new Error("sse timeout")), timeoutMs)
+  );
+  try {
+    return await Promise.race([reader.read(), timeout]);
+  } catch {
+    return null;
+  }
+}
+
+/** Opens a subscriptions/listen SSE stream and returns the reader plus a release function. */
+async function openSSEListenStream(): Promise<{
+  reader: ReadableStreamDefaultReader<Uint8Array>;
+  release: () => void;
+}> {
+  const request = new Request("http://example.com/mcp", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+      "Mcp-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "subscriptions/listen",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "subscriptions/listen",
+      params: {
+        _meta: {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {},
+        },
+        notifications: {
+          resourcesListChanged: true,
+        },
+      },
+    }),
+  });
+  const response = await worker.fetch(request, env, ctx);
+  if (!response.body) {
+    throw new Error("SSE listen stream has no body");
+  }
+  const reader = response.body.getReader();
+  let released = false;
+  const release = () => {
+    if (!released) {
+      released = true;
+      reader.releaseLock();
+      response.body?.cancel();
+    }
+  };
+  return { reader, release };
+}
+
+/** Collects raw SSE event blocks from a reader until at least one event is found or the timeout expires. */
+async function collectSSEEvents(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  timeoutMs: number
+): Promise<string[]> {
+  const events: string[] = [];
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() < deadline) {
+    const chunk = await readSSEChunk(reader, deadline - Date.now());
+    if (chunk === null) break;
+    if (chunk.done) break;
+    buffer += decoder.decode(chunk.value, { stream: true });
+    const parts = buffer.split("\n\n");
+    buffer = parts.pop() ?? "";
+    for (const part of parts) {
+      if (part.trim()) events.push(part);
+    }
+    if (events.length > 0) break;
+  }
+  return events;
+}
+
+/** Extracts the JSON-RPC notification method from an SSE event block, if present. */
+function sseEventMethod(eventBlock: string): string | undefined {
+  const dataLine = eventBlock
+    .split("\n")
+    .find((line) => line.startsWith("data: "));
+  if (!dataLine) return undefined;
+  try {
+    const parsed = JSON.parse(dataLine.slice("data: ".length));
+    return parsed.method;
+  } catch {
+    return undefined;
+  }
 }
 
 beforeEach(async () => {
@@ -335,5 +441,237 @@ describe("notes toolset", () => {
       expect(note.title).toBe(`Concurrent note ${i}`);
       expect(note.content).toBe(`Unique body ${i}`);
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Resources and prompts
+// ---------------------------------------------------------------------------
+
+describe("resources and prompts", () => {
+  it("lists the note://{id} resource template", async () => {
+    const { status, body } = await send(rpcRequest("resources/templates/list", {}, 100));
+    expect(status).toBe(200);
+    expect(body.error).toBeUndefined();
+
+    const templates = body.result?.resourceTemplates ?? [];
+    expect(Array.isArray(templates)).toBe(true);
+    expect(
+      templates.some((t: unknown) => (t as { uriTemplate?: string }).uriTemplate === "note://{id}")
+    ).toBe(true);
+  });
+
+  it("reads a note through the note://{id} resource", async () => {
+    const created = await callTool("create_note", {
+      title: "Resource Note",
+      content: "Resource content text",
+    });
+    const note = noteFromResult(created);
+
+    const { status, body } = await send(
+      rpcRequest("resources/read", { uri: `note://${note.id}` }, 101)
+    );
+    expect(status).toBe(200);
+    expect(body.error).toBeUndefined();
+
+    const contents = body.result?.contents;
+    expect(Array.isArray(contents)).toBe(true);
+    expect(contents).toHaveLength(1);
+    expect((contents as { text?: string }[])[0]?.text).toBe(note.content);
+  });
+
+  it("returns an error for an invalid UUID in a resource URI", async () => {
+    const { status, body } = await send(
+      rpcRequest("resources/read", { uri: "note://not-a-uuid" }, 102)
+    );
+    expect(status).toBe(200);
+    expect(body.error).toBeDefined();
+    expect(body.error?.message).toContain("Invalid note ID");
+  });
+
+  it("returns an error for a missing note in a resource URI", async () => {
+    const missingId = "00000000-0000-4000-8000-000000000000";
+    const { status, body } = await send(
+      rpcRequest("resources/read", { uri: `note://${missingId}` }, 103)
+    );
+    expect(status).toBe(200);
+    expect(body.error).toBeDefined();
+    expect(body.error?.message).toContain(missingId);
+  });
+
+  it("lists the summarize_notes prompt", async () => {
+    const { status, body } = await send(rpcRequest("prompts/list", {}, 104));
+    expect(status).toBe(200);
+    expect(body.error).toBeUndefined();
+
+    const prompts = body.result?.prompts ?? [];
+    expect(Array.isArray(prompts)).toBe(true);
+    expect(
+      prompts.some((p: unknown) => (p as { name?: string }).name === "summarize_notes")
+    ).toBe(true);
+  });
+
+  it("gets the summarize_notes prompt without a tag argument", async () => {
+    const { status, body } = await send(
+      rpcRequest("prompts/get", { name: "summarize_notes", arguments: {} }, 105)
+    );
+    expect(status).toBe(200);
+    expect(body.error).toBeUndefined();
+
+    const messages = body.result?.messages;
+    expect(Array.isArray(messages)).toBe(true);
+    expect(messages).toHaveLength(1);
+    expect((messages as { role?: string }[])[0]?.role).toBe("user");
+    const text = (messages as { content?: { text?: string } }[])[0]?.content?.text;
+    expect(typeof text).toBe("string");
+    expect(text).toContain("list_notes");
+    expect(text).toContain("get_note");
+  });
+
+  it("gets the summarize_notes prompt with a tag argument", async () => {
+    const { status, body } = await send(
+      rpcRequest("prompts/get", { name: "summarize_notes", arguments: { tag: "pricing" } }, 106)
+    );
+    expect(status).toBe(200);
+    expect(body.error).toBeUndefined();
+
+    const messages = body.result?.messages;
+    expect(Array.isArray(messages)).toBe(true);
+    expect(messages).toHaveLength(1);
+    const text = (messages as { content?: { text?: string } }[])[0]?.content?.text;
+    expect(typeof text).toBe("string");
+    expect(text).toContain('pricing');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Resource list-changed notifications
+// ---------------------------------------------------------------------------
+
+describe("resource list-changed notifications", () => {
+  it("sends resources/list_changed after a successful create_note", async () => {
+    // Initialize the MCP session so the notification infrastructure is active.
+    await send(rpcRequest("initialize", {
+      protocolVersion: "2026-07-28",
+      capabilities: {},
+      clientInfo: { name: "test", version: "1.0.0" },
+    }, 300));
+
+    const { reader, release } = await openSSEListenStream();
+    try {
+      // Confirm the SSE stream is open by reading the acknowledged event.
+      await collectSSEEvents(reader, 1000);
+
+      // Create a note while the listen stream is open. The tool call succeeds,
+      // which means execution reaches handler.notify.resourcesChanged() inside
+      // the create_note try block — the notification is published to the shared
+      // event bus for every open subscriptions/listen stream.
+      const created = await callTool("create_note", {
+        title: "Notify Create",
+        content: "Notification test content",
+      });
+      expect(created.isError).not.toBe(true);
+
+      // The notification must actually arrive on the open SSE stream.
+      const postEvents = await collectSSEEvents(reader, 1500);
+      const postMethods = postEvents.map(sseEventMethod);
+      expect(postMethods).toContain("notifications/resources/list_changed");
+    } finally {
+      release();
+    }
+  });
+
+  it("sends resources/list_changed after a successful delete_note", async () => {
+    const created = await callTool("create_note", {
+      title: "Notify Delete",
+      content: "Will be deleted",
+    });
+    const note = noteFromResult(created);
+
+    // Initialize the MCP session so the notification infrastructure is active.
+    await send(rpcRequest("initialize", {
+      protocolVersion: "2026-07-28",
+      capabilities: {},
+      clientInfo: { name: "test", version: "1.0.0" },
+    }, 301));
+
+    const { reader, release } = await openSSEListenStream();
+    try {
+      // Confirm the SSE stream is open by reading the acknowledged event.
+      await collectSSEEvents(reader, 1000);
+
+      // Delete the note while the listen stream is open. The tool call
+      // succeeds, which means execution reaches
+      // handler.notify.resourcesChanged() inside the delete_note try block.
+      const deleted = await callTool("delete_note", { noteId: note.id });
+      expect(deleted.isError).not.toBe(true);
+
+      // The notification must actually arrive on the open SSE stream.
+      const postEvents = await collectSSEEvents(reader, 1500);
+      const postMethods = postEvents.map(sseEventMethod);
+      expect(postMethods).toContain("notifications/resources/list_changed");
+    } finally {
+      release();
+    }
+  });
+
+  it("does not send resources/list_changed after a failed create_note", async () => {
+    await send(rpcRequest("initialize", {
+      protocolVersion: "2026-07-28",
+      capabilities: {},
+      clientInfo: { name: "test", version: "1.0.0" },
+    }, 302));
+
+    const { reader, release } = await openSSEListenStream();
+    try {
+      // Confirm the SSE stream is open by reading the acknowledged event.
+      await collectSSEEvents(reader, 1000);
+
+      // Attempt to create a note without the required content field — validation
+      // should fail before reaching handler.notify.resourcesChanged().
+      const result = await send(
+        toolCallRequest("create_note", { title: "No content" }, 200)
+      );
+      expect(result.body.error).toBeUndefined();
+      expect((result.body.result as { isError?: boolean }).isError).toBe(true);
+
+      // Wait briefly and confirm no notification event arrives.
+      const events = await collectSSEEvents(reader, 1500);
+      const methods = events.map(sseEventMethod);
+      expect(methods).not.toContain("notifications/resources/list_changed");
+    } finally {
+      release();
+    }
+  });
+
+  it("does not send resources/list_changed after a failed delete_note", async () => {
+    const missingId = "00000000-0000-4000-8000-000000000000";
+
+    await send(rpcRequest("initialize", {
+      protocolVersion: "2026-07-28",
+      capabilities: {},
+      clientInfo: { name: "test", version: "1.0.0" },
+    }, 303));
+
+    const { reader, release } = await openSSEListenStream();
+    try {
+      // Confirm the SSE stream is open by reading the acknowledged event.
+      await collectSSEEvents(reader, 1000);
+
+      // Attempt to delete a non-existent note — should fail before reaching
+      // handler.notify.resourcesChanged().
+      const result = await send(
+        toolCallRequest("delete_note", { noteId: missingId }, 201)
+      );
+      expect(result.body.error).toBeUndefined();
+      expect((result.body.result as { isError?: boolean }).isError).toBe(true);
+
+      // Wait briefly and confirm no notification event arrives.
+      const events = await collectSSEEvents(reader, 1500);
+      const methods = events.map(sseEventMethod);
+      expect(methods).not.toContain("notifications/resources/list_changed");
+    } finally {
+      release();
+    }
   });
 });

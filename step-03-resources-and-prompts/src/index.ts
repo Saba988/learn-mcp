@@ -1,6 +1,6 @@
 import { env } from "cloudflare:workers";
 import { createMcpHandler } from "agents/mcp/server";
-import { McpServer } from "@modelcontextprotocol/server";
+import { McpServer, ResourceTemplate } from "@modelcontextprotocol/server";
 import { z } from "zod";
 
 // ---------------------------------------------------------------------------
@@ -103,6 +103,16 @@ type Note = z.infer<typeof noteSchema>;
 type NoteSummary = z.infer<typeof noteSummarySchema>;
 type NoteMetadata = z.infer<typeof noteMetadataSchema>;
 type ListNotesInput = z.infer<typeof listNotesInputSchema>;
+
+// Schema for the optional `tag` argument of the summarize_notes prompt.
+const summarizeNotesPromptArgsSchema = z.object({
+  tag: z
+    .string()
+    .min(1)
+    .max(120)
+    .optional()
+    .describe("Optional tag to filter notes before summarizing."),
+});
 
 // ---------------------------------------------------------------------------
 // Tool result helpers
@@ -331,6 +341,9 @@ const handler = createMcpHandler(
 
           await notes.put(noteKey(note.id), JSON.stringify(note), { metadata });
 
+          // Notify subscribed clients that the resource list has changed.
+          handler.notify.resourcesChanged();
+
           return {
             content: [
               {
@@ -379,6 +392,9 @@ const handler = createMcpHandler(
           const title = note?.title ?? "Untitled note";
           await notes.delete(key);
 
+          // Notify subscribed clients that the resource list has changed.
+          handler.notify.resourcesChanged();
+
           const output = { deleted: true as const, id: noteId, title };
           return {
             content: [
@@ -395,6 +411,74 @@ const handler = createMcpHandler(
             "Could not delete the note because the notes store was unavailable. Try again."
           );
         }
+      }
+    );
+
+    // Resource: note://{id} — read a single note by its ID.
+    // A resource template covers resources too numerous to list individually;
+    // clients read any note by its URI without the server listing every note.
+    server.registerResource(
+      "note",
+      new ResourceTemplate("note://{id}", {
+        list: undefined, // required by the SDK; templates cover unlisted resources
+      }),
+      {
+        title: "Note",
+        mimeType: "text/plain",
+      },
+      async (uri, { id }) => {
+        const parsedId = noteIdSchema.safeParse(id);
+        if (!parsedId.success) {
+          throw new Error(`Invalid note ID: ${id}`);
+        }
+
+        const raw = await notes.get(noteKey(parsedId.data));
+        if (raw === null) {
+          throw new Error(
+            `No note found with ID ${parsedId.data}. Use list_notes to find valid note IDs.`
+          );
+        }
+
+        const note = parseStoredNote(raw);
+        if (note === null) {
+          throw new Error(
+            `Note ${parsedId.data} could not be read because its stored data is invalid.`
+          );
+        }
+
+        return {
+          contents: [
+            {
+              uri: uri.href,
+              mimeType: "text/plain",
+              text: note.content,
+            },
+          ],
+        };
+      }
+    );
+
+    // Prompt: summarize_notes — a ready-made message template the user picks.
+    server.registerPrompt(
+      "summarize_notes",
+      {
+        description:
+          "Summarize the user's notes, optionally filtered by a tag.",
+        argsSchema: summarizeNotesPromptArgsSchema,
+      },
+      async ({ tag }) => {
+        const filterText = tag ? ` with the tag "${tag}"` : "";
+        return {
+          messages: [
+            {
+              role: "user" as const,
+              content: {
+                type: "text" as const,
+                text: `Summarize the user's notes${filterText}. Use the list_notes tool to find note IDs, then use get_note to read each note's full text, and provide a concise summary of their content.`,
+              },
+            },
+          ],
+        };
       }
     );
 

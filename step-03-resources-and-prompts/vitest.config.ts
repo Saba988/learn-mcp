@@ -4,9 +4,9 @@ import { cloudflareTest } from "@cloudflare/vitest-plugin";
 export default defineConfig({
   plugins: [
     cloudflareTest({
-      // Load the Worker's KV binding (NOTES) from wrangler.jsonc so tests
+      // Load the Worker's KV binding (NOTES) from cloudflare.config.ts so tests
       // run against Cloudflare's local KV simulation.
-      wrangler: { configPath: "wrangler.jsonc" },
+      config: true,
     }),
   ],
   test: {
